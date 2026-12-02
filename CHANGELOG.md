@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1
+  * Fix pagination data loss for `features`, `guides`, `pages` and `track_types`: add the missing `filter` pipeline stage to their request bodies so `set_request_body_filters` can advance it per page (previously every page request was identical, so the API kept returning the same top-`record_limit` rows and the sync falsely reported no more pages)
+  * Fix a related early-exit when `record_limit` is small relative to the number of distinct replication-key groups per page: retry with the self-healed, larger `record_limit` instead of ending the sync on the held-back boundary group [#147](https://github.com/singer-io/tap-pendo/pull/147)
+
 ## 2.0.0
   * primary key of `visitor_history`, `events`, `page_events`, `feature_events`, `track_events`, `guide_events` and `poll_events` is now `_sdc_record_hash`, so the target no longer merges distinct rows into one [SAC-32693]
   * Add `analytics_session_id` and `tab_id` to the event stream schemas, and `event_id` to `guide_events` and `poll_events`
