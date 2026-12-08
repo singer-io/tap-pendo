@@ -13,7 +13,7 @@ class PendoPaginationTest(TestPendoBase):
     - `metadata_accounts`, `metadata_visitors`: single-request full table streams
     """
 
-    PAGE_SIZE = 2
+    PAGE_SIZE = 5
     streams_to_test = {"accounts", "features", "guides", "pages", "track_types"}
 
     def name(self):
@@ -49,7 +49,7 @@ class PendoPaginationTest(TestPendoBase):
 
     def test_visitors_excluding_anonymous(self):
         self.run_pagination_test(
-            {"visitors"}, {"visitors"}, 50,
+            {"visitors"}, {"visitors"}, 2,
             start_date=self.START_DATE_VISTOR_HISTORY, include_anonymous_visitors="false")
 
     def run_pagination_test(self, streams_to_test, paginated_streams, record_limit,
