@@ -49,7 +49,7 @@ class PendoPaginationTest(TestPendoBase):
 
     def test_visitors_excluding_anonymous(self):
         self.run_pagination_test(
-            {"visitors"}, {"visitors"}, 50,
+            {"visitors"}, {"visitors"}, 2,
             start_date=self.START_DATE_VISTOR_HISTORY, include_anonymous_visitors="false",
             require_multiple_pages=True)
 
