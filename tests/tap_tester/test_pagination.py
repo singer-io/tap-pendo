@@ -13,7 +13,7 @@ class PendoPaginationTest(TestPendoBase):
     - `metadata_accounts`, `metadata_visitors`: single-request full table streams
     """
 
-    PAGE_SIZE = 5
+    PAGE_SIZE = 2
     streams_to_test = {"accounts", "features", "guides", "pages", "track_types"}
 
     def name(self):
@@ -49,11 +49,12 @@ class PendoPaginationTest(TestPendoBase):
 
     def test_visitors_excluding_anonymous(self):
         self.run_pagination_test(
-            {"visitors"}, {"visitors"}, 2,
-            start_date=self.START_DATE_VISTOR_HISTORY, include_anonymous_visitors="false")
+            {"visitors"}, {"visitors"}, 50,
+            start_date=self.START_DATE_VISTOR_HISTORY, include_anonymous_visitors="false",
+            require_multiple_pages=True)
 
     def run_pagination_test(self, streams_to_test, paginated_streams, record_limit,
-                            start_date=None, include_anonymous_visitors=None):
+                            start_date=None, include_anonymous_visitors=None, require_multiple_pages=True):
         self.streams_to_test = streams_to_test
         self.record_limit = record_limit
         self.start_date = start_date
@@ -76,7 +77,7 @@ class PendoPaginationTest(TestPendoBase):
             with self.subTest(stream=stream):
                 records = [message['data'] for message in synced_records.get(stream, {}).get('messages', [])
                            if message.get('action') == 'upsert']
-                minimum = record_limit if stream in paginated_streams else 0
+                minimum = record_limit if require_multiple_pages and stream in paginated_streams else 0
                 self.assertGreater(
                     record_count_by_stream.get(stream, 0), minimum,
                     msg="Stream {} replicated {} records; expected more than {}".format(
