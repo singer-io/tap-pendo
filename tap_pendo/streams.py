@@ -143,6 +143,10 @@ class RecordLimitTooSmallError(Exception):
     pass
 
 
+class ActiveDaysTooLargeError(Exception):
+    pass
+
+
 class Endpoints():
     endpoint = ""
     method = ""
@@ -181,6 +185,8 @@ class Stream():
     request_retry_count = 1
     last_processed = None
     last_synced_record = {}
+    pages_follow_replication_key = True
+    pending_sub_stream = None
 
     # initialized the endpoint attribute which can be overriden by child streams based on
     # the different parameters used by the stream.
@@ -472,6 +478,9 @@ class Stream():
         # On ressuming, once replication of bookmarked parent_id is done, for next parent_id replication should start from original bookmark
         self.update_bookmark(state=state, stream=sub_stream.name, bookmark_value=previous_sync_completed_ts, bookmark_key="previous_sync_completed_ts")
 
+    def sync_pending_sub_stream(self, state):
+        """Syncs the sub-stream of the page just written, for streams that defer it until then"""
+
     def sync_substream(self, state, parent, sub_stream, parent_response, is_last_batch=True):
         # If last sync was interrupted, get last processed parent record
         last_processed = self.get_last_processed(state, sub_stream)
@@ -503,6 +512,10 @@ class Stream():
                             sub_stream.key_properties)
 
         last_processed_key = parent.key_properties[0] if isinstance(parent, Visitors) else humps.decamelize(self.replication_key)
+        if isinstance(parent, Visitors):
+            # Each history call returns one day, so learn which days each visitor was active
+            earliest = min(strptime_to_utc(last_replication_date), strptime_to_utc(previous_sync_completed_ts))
+            parent_response = sub_stream.with_active_days(parent_response, earliest, last_processed)
         # Loop over records of parent stream
         for record in parent_response:
             try:
@@ -1026,7 +1039,9 @@ class LazyAggregationStream(Stream):
 
     def sync(self, state, start_date=None, key_id=None, parent_last_updated=None):
         loop_for_records = self.is_loop_required()
-        stream_response = self.request(self.name, json=self.get_body()) or []
+        # The page's filter follows the last record written, so keep this page's body to fetch it again
+        body = self.get_body()
+        stream_response = self.request(self.name, json=body) or []
 
         # Get and intialize sub-stream for the current stream
         if STREAMS.get(SUB_STREAMS.get(self.name)):
@@ -1034,15 +1049,22 @@ class LazyAggregationStream(Stream):
         else:
             sub_stream = None
 
-        # Sync substream if the current stream has sub-stream and selected in the catalog
-        if stream_response and sub_stream and sub_stream.is_selected():
-            self.sync_substream(state, self, sub_stream, stream_response)
-
-            # Get parent data again as stream_response returned from request() is a generator
-            # which flush out during sync_substream call above
-            stream_response = self.request(self.name, json=self.get_body()) or []
+        # The sub-stream of this page syncs in sync_pending_sub_stream, after the page and its bookmark are written,
+        # so the parent keeps its records when the sub-stream runs out of time
+        if sub_stream and sub_stream.is_selected():
+            self.pending_sub_stream = (sub_stream, body, not loop_for_records)
 
         return (self.stream, stream_response), loop_for_records
+
+    def sync_pending_sub_stream(self, state):
+        if not self.pending_sub_stream:
+            return
+        sub_stream, body, is_last_batch = self.pending_sub_stream
+        self.pending_sub_stream = None
+        # Get parent data again as the response returned from request() is a generator,
+        # which writing the parent's records used up
+        parent_response = self.request(self.name, json=body) or []
+        self.sync_substream(state, self, sub_stream, parent_response, is_last_batch=is_last_batch)
 
 class EventsBase(Stream):
     DATE_WINDOW_SIZE = 1
@@ -1620,8 +1642,99 @@ class VisitorHistory(Stream):
     endpoint = Endpoints(
         "/api/v1/visitor/{visitorId}/history", "GET", headers, params)
 
+    # Visitors whose active days are looked up in one aggregation
+    ACTIVE_DAYS_BATCH_SIZE = 500
+    # Event sources whose days mark a visitor as active: history lists pages, features, track events and guides
+    ACTIVE_DAYS_SOURCES = ("events", "trackEvents", "guideEvents")
+
+    def __init__(self, config):
+        super().__init__(config=config)
+        # visitor id -> start (epoch ms) of each day the visitor was active, for the current batch
+        # of visitors. Every day is requested when it is None, or a visitor's days are None
+        self.active_days = None
+
     def get_params(self, start_time):
         return {"starttime": start_time}
+
+    def get_lookback_start(self, start_date):
+        abs_start, _ = get_absolute_start_end_time(start_date)
+        return abs_start - timedelta(days=self.lookback_window())
+
+    def with_active_days(self, visitors, start_date, last_processed=None):
+        """Yields the visitors and loads the active days of each batch before yielding its first visitor.
+        start_date is the earliest bookmark any of them syncs from. A resumed sync skips the visitors
+        before last_processed, so their days aren't looked up."""
+        first = int((self.get_lookback_start(start_date) - timedelta(days=2)).timestamp()) * 1000
+        batch, visitor_ids = [], []
+        for visitor in visitors:
+            skipped = self.is_before(visitor['visitor_id'], last_processed)
+            if skipped and not batch:
+                yield visitor
+                continue
+            batch.append(visitor)
+            if not skipped:
+                visitor_ids.append(visitor['visitor_id'])
+            if len(visitor_ids) >= self.ACTIVE_DAYS_BATCH_SIZE:
+                self.active_days = self.get_active_days(visitor_ids, first)
+                yield from batch
+                batch, visitor_ids = [], []
+        if batch:
+            self.active_days = self.get_active_days(visitor_ids, first) if visitor_ids else {}
+            yield from batch
+        self.active_days = None
+
+    @staticmethod
+    def is_before(visitor_id, last_processed):
+        """Whether sync_substream skips the visitor as one a sync that was interrupted already synced"""
+        try:
+            return bool(last_processed) and visitor_id < last_processed
+        except TypeError:
+            # sync_substream doesn't skip a visitor it can't compare
+            return False
+
+    def get_active_days(self, visitor_ids, first):
+        """Returns visitor id -> day starts (epoch ms) on which the visitor has events since first.
+        Pendo's day buckets start at midnight in the subscription's time zone, the same days the
+        history endpoint returns one of per call. A visitor's days are None if Pendo can't answer."""
+        active_days = {visitor_id: set() for visitor_id in visitor_ids}
+        aggregation = VisitorActiveDays(self.config)
+        try:
+            for source in self.ACTIVE_DAYS_SOURCES:
+                for row in aggregation.get_rows(source, visitor_ids, first):
+                    if row.get('visitor_id') in active_days and row.get('day'):
+                        active_days[row['visitor_id']].add(row['day'])
+        except ActiveDaysTooLargeError as err:
+            if len(visitor_ids) > 1:
+                # Fewer visitors make a cheaper query, while backoff would resend the same one
+                half = len(visitor_ids) // 2
+                LOGGER.warning("Looking up active days of %s visitors failed, retrying %s at a time: %s",
+                               len(visitor_ids), half, err)
+                return {**self.get_active_days(visitor_ids[:half], first),
+                        **self.get_active_days(visitor_ids[half:], first)}
+            LOGGER.warning("Unable to look up active days of visitor %s, requesting every day of its history: %s",
+                           visitor_ids[0], err)
+            return {visitor_ids[0]: None}
+        except requests.exceptions.RequestException as err:
+            LOGGER.warning("Unable to look up active days of %s visitors, requesting every day of their history: %s",
+                           len(visitor_ids), err)
+            return dict.fromkeys(visitor_ids)
+        return active_days
+
+    def get_windows(self, key_id, lookback, last_window):
+        """Returns the starts of the days to request history for, in order"""
+        days = None if self.active_days is None else self.active_days.get(key_id, set())
+        if days is None:
+            windows = []
+            window_next = lookback
+            while window_next <= last_window:
+                windows.append(window_next)
+                window_next = window_next + timedelta(days=self.DATE_WINDOW_SIZE)
+            return windows
+
+        # The day that contains lookback starts up to a day before it (25 hours on a daylight saving day)
+        earliest = lookback - timedelta(hours=25)
+        days = (datetime.fromtimestamp(day / 1000, timezone.utc) for day in days)
+        return sorted(day for day in days if earliest < day <= last_window)
 
     def sync(self, state, start_date=None, key_id=None, parent_last_updated=None):
         update_currently_syncing(state, self.name)
@@ -1629,14 +1742,14 @@ class VisitorHistory(Stream):
         # using "start_date" that is passed and not using the bookmark
         # value stored in the state file, as it will be updated after
         # every sync of child stream for parent stream
-        abs_start, abs_end = get_absolute_start_end_time(start_date)
-        lookback = abs_start - timedelta(days=self.lookback_window())
-        window_next = lookback
+        _, abs_end = get_absolute_start_end_time(start_date)
+        lookback = self.get_lookback_start(start_date)
 
-        # Get data with sliding window upto abs_end
-        # After parent last updated there won't be new records
-        while window_next <= abs_end+timedelta(days=1) and window_next <= parent_last_updated+timedelta(days=1):
-            ts = int(window_next.timestamp()) * 1000
+        # Each call returns one day of history, so request only the days the visitor was active,
+        # up to abs_end. After parent last updated there won't be new records
+        last_window = min(abs_end, parent_last_updated) + timedelta(days=1)
+        for window_start in self.get_windows(key_id, lookback, last_window):
+            ts = int(window_start.timestamp()) * 1000
             params = self.get_params(start_time=ts)
             visitor_history = self.request(endpoint=self.name,
                                            params=params,
@@ -1644,7 +1757,6 @@ class VisitorHistory(Stream):
             for visitor in visitor_history:
                 visitor['visitorId'] = key_id
                 yield visitor
-            window_next = window_next + timedelta(days=self.DATE_WINDOW_SIZE) # Update window for next call
 
     def transform(self, record):
         record = super().transform(record)
@@ -1653,8 +1765,46 @@ class VisitorHistory(Stream):
         return record
 
 
+class VisitorActiveDays(Stream):
+    """The days visitors were active, so visitor_history skips the days they weren't. Not a stream of the catalog."""
+    name = "visitor_active_days"
+
+    # Sources of raw events, which have no day of their own
+    RAW_EVENT_SOURCES = ("guideEvents",)
+
+    def get_rows(self, source, visitor_ids, first):
+        pipeline = [{
+            "source": {
+                # The history endpoint returns every app's history, whichever apps are configured
+                source: {"appId": 'expandAppIds("*")'},
+                "timeSeries": {
+                    "period": "dayRange",
+                    "first": first,
+                    "last": "now()"
+                }
+            }
+        }, {
+            "filter": f"contains({json.dumps(visitor_ids)}, visitorId)"
+        }]
+        if source in self.RAW_EVENT_SOURCES:
+            pipeline.append({"eval": {"day": 'startOfPeriod("dayRange", browserTime)'}})
+        pipeline.append({"group": {"group": ["visitorId", "day"]}})
+        body = {"response": {"mimeType": "application/json"}, "request": {"pipeline": pipeline}}
+        return self.request(self.name, json=body).get('results') or []
+
+    def send_request_get_results(self, req, endpoint, params, count, **kwargs):
+        try:
+            return super().send_request_get_results(req, endpoint, params, count, **kwargs)
+        except requests.exceptions.RequestException as err:
+            if is_query_too_large(err):
+                raise ActiveDaysTooLargeError(err) from err
+            raise
+
+
 class Visitors(LazyAggregationStream):
     name = "visitors"
+    # Pages follow visitorId, so a later page can hold visitors updated before an earlier page's newest
+    pages_follow_replication_key = False
     replication_method = "INCREMENTAL"
     replication_key = "lastupdated"
     key_properties = ["visitor_id"]
