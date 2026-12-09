@@ -1644,8 +1644,9 @@ class VisitorHistory(Stream):
 
     # Visitors whose active days are looked up in one aggregation
     ACTIVE_DAYS_BATCH_SIZE = 500
-    # Event sources whose days mark a visitor as active: history lists pages, features, track events and guides
-    ACTIVE_DAYS_SOURCES = ("events", "trackEvents", "guideEvents")
+    # Event sources whose days mark a visitor as active: history lists pages, features, track events,
+    # guides and poll responses
+    ACTIVE_DAYS_SOURCES = ("events", "trackEvents", "guideEvents", "pollEvents")
 
     def __init__(self, config):
         super().__init__(config=config)
@@ -1770,7 +1771,7 @@ class VisitorActiveDays(Stream):
     name = "visitor_active_days"
 
     # Sources of raw events, which have no day of their own
-    RAW_EVENT_SOURCES = ("guideEvents",)
+    RAW_EVENT_SOURCES = ("guideEvents", "pollEvents")
 
     def get_rows(self, source, visitor_ids, first):
         pipeline = [{

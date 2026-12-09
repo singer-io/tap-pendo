@@ -75,22 +75,24 @@ class TestActiveDays(unittest.TestCase):
             {"results": [{"visitor_id": "v1", "day": 100}, {"visitor_id": "v2", "day": 200}]},
             {"results": [{"visitor_id": "v1", "day": 300}, {"visitor_id": "other", "day": 400}]},
             {"results": [{"visitor_id": "v3", "day": 500}, {"visitor_id": "v2", "day": 200}]},
+            {"results": [{"visitor_id": "v2", "day": 600}]},
         ]
         active_days = VisitorHistory(CONFIG).get_active_days(["v1", "v2", "v3"], 0)
 
-        self.assertEqual(active_days, {"v1": {100, 300}, "v2": {200}, "v3": {500}})
+        self.assertEqual(active_days, {"v1": {100, 300}, "v2": {200, 600}, "v3": {500}})
         pipelines = [call.kwargs["json"]["request"]["pipeline"] for call in mocked_request.call_args_list]
         self.assertEqual([list(pipeline[0]["source"])[0] for pipeline in pipelines],
-                         ["events", "trackEvents", "guideEvents"])
+                         ["events", "trackEvents", "guideEvents", "pollEvents"])
         for pipeline in pipelines:
             source = list(pipeline[0]["source"])[0]
             # History holds every app's entries, so the configured app ids must not narrow the days
             self.assertEqual(pipeline[0]["source"][source], {"appId": 'expandAppIds("*")'})
             self.assertEqual(pipeline[1], {"filter": 'contains(["v1", "v2", "v3"], visitorId)'})
             self.assertEqual(pipeline[-1], {"group": {"group": ["visitorId", "day"]}})
-        # Guide events are raw events, so their day comes from their time
-        self.assertEqual(len(pipelines[1]), 3)
-        self.assertEqual(pipelines[2][2], {"eval": {"day": 'startOfPeriod("dayRange", browserTime)'}})
+        # Guide and poll events are raw events, so their day comes from their time
+        self.assertEqual([len(pipeline) for pipeline in pipelines], [3, 3, 4, 4])
+        for pipeline in pipelines[2:]:
+            self.assertEqual(pipeline[2], {"eval": {"day": 'startOfPeriod("dayRange", browserTime)'}})
 
     @mock.patch.object(VisitorActiveDays, "request", side_effect=requests.exceptions.HTTPError("failed"))
     def test_unknown_when_aggregation_fails(self, _):
