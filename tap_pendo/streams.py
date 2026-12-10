@@ -1785,7 +1785,7 @@ class VisitorActiveDays(Stream):
                 }
             }
         }, {
-            "filter": f"contains({json.dumps(visitor_ids)}, visitorId)"
+            "filter": f"contains({json.dumps(visitor_ids, ensure_ascii=False)}, visitorId)"
         }]
         if source in self.RAW_EVENT_SOURCES:
             pipeline.append({"eval": {"day": 'startOfPeriod("dayRange", browserTime)'}})
