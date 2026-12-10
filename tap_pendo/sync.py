@@ -61,12 +61,17 @@ def sync_stream(state, start_date, instance):
                 # preserve the last processed record which will be useful if stream supports pagination
                 instance.last_synced_record = record
 
-            # Update bookmark and write state for the stream with new_bookmark
-            instance.update_bookmark(state, instance.name, strftime(new_bookmark),
+            # Update bookmark and write state for the stream with new_bookmark. When pages don't follow the
+            # replication key, a later page can hold records older than new_bookmark, so until the last page
+            # the saved bookmark stays where this sync started, and an interrupted sync writes them on resume
+            saved_bookmark = new_bookmark if instance.pages_follow_replication_key or not loop_for_records else bookmark_dttm
+            instance.update_bookmark(state, instance.name, strftime(saved_bookmark),
                                      instance.replication_key)
             singer.write_state(state)
             # Free this batch before the next instance.sync call loads another page
             del records
+            # With the page and its bookmark saved, a sub-stream that runs out of time no longer costs the parent its records
+            instance.sync_pending_sub_stream(state)
 
         return counter.value
 
